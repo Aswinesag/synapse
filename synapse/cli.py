@@ -26,8 +26,7 @@ from synapse.cache import build_dependency_graph_cached
 from synapse.chain import extract_chain
 from synapse.clipboard import copy_to_clipboard
 from synapse.graph import build_dependency_graph
-from synapse.parser import read_python_source
-from synapse.tokens import compute_chain_tokens, strip_source
+from synapse.tokens import compute_chain_tokens
 
 app = typer.Typer(help="synapse: surgical dependency-chain extraction for AI coding agents.")
 
@@ -184,21 +183,11 @@ def pack(
     if report.over_budget:
         _err(f"  ⚠ OVER BUDGET by {report.total_stripped - report.budget} tokens")
 
-    # Build the actual packed content.
+    # Build the actual packed content reusing stripped sources computed above.
     packed_parts = []
     for f in report.files:
-        try:
-            source = read_python_source(f.file)
-        except (OSError, UnicodeDecodeError, SyntaxError, LookupError):
-            continue
-        content = strip_source(
-            source,
-            strip_comments=strip_comments,
-            strip_docstrings=strip_docstrings,
-            strip_blank_lines=strip_blank_lines,
-        )
         rel = f.file.relative_to(root)
-        packed_parts.append(f"# ===== FILE: {rel} (depth={f.depth}) =====\n{content}")
+        packed_parts.append(f"# ===== FILE: {rel} (depth={f.depth}) =====\n{f.stripped_source}")
 
     packed_content = "\n\n".join(packed_parts)
 

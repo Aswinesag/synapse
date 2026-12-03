@@ -118,3 +118,17 @@ def test_namespace_package_bare_import_not_external(tmp_path: Path) -> None:
     ext = [e for e in graph.edges_from(main) if e.is_external]
     assert ext == []
     assert {e.to_file for e in graph.edges_from(main) if e.to_file is not None} == {(ns / "mod.py").resolve()}
+
+
+def test_dependency_graph_builds_edge_indexes(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("import b\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("X = 1\n", encoding="utf-8")
+
+    graph = build_dependency_graph(tmp_path)
+    a = (tmp_path / "a.py").resolve()
+    b = (tmp_path / "b.py").resolve()
+
+    assert getattr(graph, "_from_index", None) is not None
+    assert getattr(graph, "_to_index", None) is not None
+    assert [e.to_file for e in graph.edges_from(a)] == [b]
+    assert [e.from_file for e in graph.edges_to(b)] == [a]

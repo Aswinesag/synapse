@@ -214,6 +214,7 @@ class FileTokenInfo:
     raw_tokens: TokenCount
     stripped_tokens: TokenCount
     depth: int
+    stripped_source: str = ""
 
 
 @dataclass
@@ -274,7 +275,13 @@ def compute_chain_tokens(
         stripped = count_tokens(stripped_source)
 
         report.files.append(
-            FileTokenInfo(file=node.file, raw_tokens=raw, stripped_tokens=stripped, depth=node.depth)
+            FileTokenInfo(
+                file=node.file,
+                raw_tokens=raw,
+                stripped_tokens=stripped,
+                depth=node.depth,
+                stripped_source=stripped_source,
+            )
         )
 
     return report

@@ -89,3 +89,14 @@ def test_compute_chain_tokens_reads_bom_and_latin1_cookie(tmp_path: Path, monkey
     chain = extract_chain(graph, bom_file, max_depth=1)
     report = compute_chain_tokens(chain)
     assert len(report.files) == 2
+
+
+def test_compute_chain_tokens_retains_stripped_source(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(tokens_mod, "_encoder_load_attempted", True)
+    monkeypatch.setattr(tokens_mod, "_encoder_cache", {tokens_mod.TOKEN_ENCODING_NAME: None})
+
+    (tmp_path / "main.py").write_text("# comment\nx = 1\n", encoding="utf-8")
+    graph = build_dependency_graph(tmp_path)
+    chain = extract_chain(graph, tmp_path / "main.py", max_depth=1)
+    report = compute_chain_tokens(chain)
+    assert report.files[0].stripped_source == "x = 1"

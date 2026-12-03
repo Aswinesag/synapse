@@ -44,3 +44,77 @@ def test_corrupted_cache_recovers_cleanly(tmp_path: Path) -> None:
     graph, stats = build_dependency_graph_cached(tmp_path)
     assert len(graph.nodes) == 1
     assert stats.misses == 1
+
+
+def test_cache_uses_schema_version_and_posix_keys(tmp_path: Path) -> None:
+    import json
+
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    (sub / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+    build_dependency_graph_cached(tmp_path)
+    raw = json.loads((tmp_path / ".synapse" / "cache.json").read_text(encoding="utf-8"))
+    assert raw["schema_version"] == 2
+    assert "pkg/mod.py" in raw["entries"]
+    assert "pkg\\mod.py" not in raw["entries"]
+
+
+def test_cache_invalidates_incompatible_or_unversioned_schema(tmp_path: Path) -> None:
+    import json
+
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    mt = f.stat().st_mtime
+    (tmp_path / ".synapse").mkdir()
+    # Unversioned legacy/incompatible payload that previously raised TypeError on extra_field
+    (tmp_path / ".synapse" / "cache.json").write_text(
+        json.dumps(
+            {
+                "a.py": {
+                    "mtime": mt,
+                    "symbol_map": {
+                        "path": "a.py",
+                        "imports": [
+                            {
+                                "module": "x",
+                                "names": [],
+                                "alias": None,
+                                "lineno": 1,
+                                "is_relative": False,
+                                "level": 0,
+                                "extra_field": 1,
+                            }
+                        ],
+                        "definitions": [],
+                        "parse_error": None,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    graph, stats = build_dependency_graph_cached(tmp_path)
+    assert len(graph.nodes) == 1
+    assert stats.misses == 1
+
+
+def test_warm_cache_skips_disk_rewrite_when_unchanged(tmp_path: Path, monkeypatch) -> None:
+    import synapse.cache as cache_mod
+
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    build_dependency_graph_cached(tmp_path)
+
+    save_calls = 0
+    orig_save = cache_mod._save_raw_cache
+
+    def counted_save(*args, **kwargs):
+        nonlocal save_calls
+        save_calls += 1
+        return orig_save(*args, **kwargs)
+
+    monkeypatch.setattr(cache_mod, "_save_raw_cache", counted_save)
+    _, stats = build_dependency_graph_cached(tmp_path)
+    assert stats.hits == 1
+    assert save_calls == 0

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -29,6 +31,7 @@ from synapse.parser import DefinitionRecord, FileSymbolMap, ImportRecord, parse_
 
 CACHE_DIRNAME = ".synapse"
 CACHE_FILENAME = "cache.json"
+CACHE_SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -53,7 +56,7 @@ def _hash_file(path: Path) -> str | None:
 
 def _serialize_symbol_map(fsm: FileSymbolMap, root: Path) -> dict:
     return {
-        "path": str(fsm.path.relative_to(root)),
+        "path": fsm.path.relative_to(root).as_posix(),
         "imports": [asdict(i) for i in fsm.imports],
         "definitions": [asdict(d) for d in fsm.definitions],
         "parse_error": fsm.parse_error,
@@ -78,16 +81,37 @@ def _load_raw_cache(root: Path) -> dict:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         # Corrupted cache file should never crash the tool — just treat as empty.
         return {}
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != CACHE_SCHEMA_VERSION
+        or not isinstance(data.get("entries"), dict)
+    ):
+        return {}
+    return data["entries"]
 
 
 def _save_raw_cache(root: Path, entries: dict) -> None:
     path = _cache_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(entries, indent=None), encoding="utf-8")
+    payload = json.dumps(
+        {"schema_version": CACHE_SCHEMA_VERSION, "entries": entries},
+        separators=(",", ":"),
+    )
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".cache_", suffix=".tmp")
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_or_parse_files(
@@ -105,11 +129,11 @@ def load_or_parse_files(
     nodes: dict[Path, FileSymbolMap] = {}
     stats = CacheStats()
 
-    current_relpaths = {str(f.relative_to(root)) for f in files}
+    current_relpaths = {f.relative_to(root).as_posix() for f in files}
     stats.dropped = sum(1 for k in old_cache if k not in current_relpaths)
 
     for f in files:
-        relpath = str(f.relative_to(root))
+        relpath = f.relative_to(root).as_posix()
         try:
             current_mtime = f.stat().st_mtime
         except OSError:
@@ -119,22 +143,28 @@ def load_or_parse_files(
 
         cached_entry = old_cache.get(relpath)
 
-        if cached_entry is not None and cached_entry.get("mtime") == current_mtime:
+        if isinstance(cached_entry, dict) and cached_entry.get("mtime") == current_mtime:
             # Tier 1: mtime unchanged, trust cache without hashing.
-            nodes[f] = _deserialize_symbol_map(cached_entry["symbol_map"], root)
-            new_cache[relpath] = cached_entry
-            stats.hits += 1
-            continue
+            try:
+                nodes[f] = _deserialize_symbol_map(cached_entry["symbol_map"], root)
+                new_cache[relpath] = cached_entry
+                stats.hits += 1
+                continue
+            except (KeyError, TypeError, ValueError):
+                pass
 
         current_hash = _hash_file(f)
 
-        if cached_entry is not None and cached_entry.get("hash") == current_hash:
+        if isinstance(cached_entry, dict) and cached_entry.get("hash") == current_hash:
             # Tier 2: mtime changed but content identical (touch/checkout).
             # Reuse the parse, but refresh mtime so next run hits tier 1 again.
-            nodes[f] = _deserialize_symbol_map(cached_entry["symbol_map"], root)
-            new_cache[relpath] = {**cached_entry, "mtime": current_mtime}
-            stats.touched += 1
-            continue
+            try:
+                nodes[f] = _deserialize_symbol_map(cached_entry["symbol_map"], root)
+                new_cache[relpath] = {**cached_entry, "mtime": current_mtime}
+                stats.touched += 1
+                continue
+            except (KeyError, TypeError, ValueError):
+                pass
 
         # Tier 3: real miss — new file or actual content change.
         symbol_map = parse_file(f)
@@ -197,7 +227,8 @@ def build_dependency_graph_cached(root: str | Path) -> tuple[DependencyGraph, Ca
     root = Path(root).resolve()
     files = discover_python_files(root)
     nodes, stats, new_cache = load_or_parse_files(root, files)
-    _save_raw_cache(root, new_cache)
+    if stats.misses or stats.touched or stats.dropped or not _cache_path(root).exists():
+        _save_raw_cache(root, new_cache)
     stats.gitignore_updated = ensure_gitignore_entry(root)
     graph = assemble_graph(root, files, nodes)
     return graph, stats

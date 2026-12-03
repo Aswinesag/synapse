@@ -54,12 +54,32 @@ class DependencyGraph:
     edges: list[Edge] = field(default_factory=list)
     module_index: dict[str, Path] = field(default_factory=dict)
     namespace_packages: set[str] = field(default_factory=set)
+    _from_index: dict[Path, list[Edge]] | None = field(default=None, init=False, repr=False, compare=False)
+    _to_index: dict[Path, list[Edge]] | None = field(default=None, init=False, repr=False, compare=False)
+    _indexed_edge_count: int = field(default=-1, init=False, repr=False, compare=False)
+
+    def _ensure_edge_indexes(self) -> None:
+        if self._from_index is not None and self._to_index is not None and self._indexed_edge_count == len(self.edges):
+            return
+        from_idx: dict[Path, list[Edge]] = {}
+        to_idx: dict[Path, list[Edge]] = {}
+        for e in self.edges:
+            from_idx.setdefault(e.from_file, []).append(e)
+            if e.to_file is not None:
+                to_idx.setdefault(e.to_file, []).append(e)
+        self._from_index = from_idx
+        self._to_index = to_idx
+        self._indexed_edge_count = len(self.edges)
 
     def edges_from(self, file_path: Path) -> list[Edge]:
-        return [e for e in self.edges if e.from_file == file_path]
+        self._ensure_edge_indexes()
+        assert self._from_index is not None
+        return self._from_index.get(file_path, [])
 
     def edges_to(self, file_path: Path) -> list[Edge]:
-        return [e for e in self.edges if e.to_file == file_path]
+        self._ensure_edge_indexes()
+        assert self._to_index is not None
+        return self._to_index.get(file_path, [])
 
 
 def discover_python_files(root: str | Path, ignore_dirs: set[str] | None = None) -> list[Path]:
@@ -217,13 +237,14 @@ def _resolve_import(
 def _ancestor_init_files(
     source_file: Path,
     target_file: Path,
-    root: Path,
     module_index: dict[str, Path],
+    file_to_module: dict[Path, str],
     nodes: dict[Path, FileSymbolMap],
-    src_layout: bool,
 ) -> list[Path]:
     """Return non-empty ancestor `__init__.py` files executed before importing `target_file`."""
-    dotted = _file_to_module_path(target_file, root, src_layout=src_layout)
+    dotted = file_to_module.get(target_file, "")
+    if "." not in dotted:
+        return []
     parts = dotted.split(".")
     ancestors: list[Path] = []
     for i in range(1, len(parts)):
@@ -242,6 +263,7 @@ def _follow_reexports(
     symbol_names: list[str],
     root: Path,
     module_index: dict[str, Path],
+    file_to_module: dict[Path, str],
     nodes: dict[Path, FileSymbolMap],
     src_layout: bool,
     visited: set[tuple[Path, str]] | None = None,
@@ -253,7 +275,7 @@ def _follow_reexports(
     if init_map is None or init_map.parse_error:
         return []
 
-    init_dotted = _file_to_module_path(init_file, root, src_layout=src_layout)
+    init_dotted = file_to_module.get(init_file, "")
     if symbol_names == ["*"]:
         if init_map.all_exports is not None:
             requested = list(init_map.all_exports)
@@ -293,7 +315,9 @@ def _follow_reexports(
             if resolved not in targets:
                 targets.append(resolved)
             if resolved.name == "__init__.py" and resolved != init_file:
-                for deeper in _follow_reexports(resolved, [sym], root, module_index, nodes, src_layout, visited):
+                for deeper in _follow_reexports(
+                    resolved, [sym], root, module_index, file_to_module, nodes, src_layout, visited
+                ):
                     if deeper not in targets:
                         targets.append(deeper)
     return targets
@@ -304,6 +328,7 @@ def _resolve_import_targets(
     imp: ImportRecord,
     root: Path,
     module_index: dict[str, Path],
+    file_to_module: dict[Path, str],
     namespace_packages: set[str],
     nodes: dict[Path, FileSymbolMap],
     src_layout: bool,
@@ -326,12 +351,14 @@ def _resolve_import_targets(
         return [], True
 
     targets: list[Path] = [primary]
-    for anc in _ancestor_init_files(file_path, primary, root, module_index, nodes, src_layout):
+    for anc in _ancestor_init_files(file_path, primary, module_index, file_to_module, nodes):
         if anc not in targets:
             targets.append(anc)
 
     if primary.name == "__init__.py" and imp.names and primary == module_index.get(base_dotted):
-        for re_target in _follow_reexports(primary, imp.names, root, module_index, nodes, src_layout):
+        for re_target in _follow_reexports(
+            primary, imp.names, root, module_index, file_to_module, nodes, src_layout
+        ):
             if re_target not in targets:
                 targets.append(re_target)
 
@@ -364,6 +391,7 @@ def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMa
     """
     src_layout = _detect_src_layout(root, files)
     module_index = build_module_index(root, files, src_layout=src_layout)
+    file_to_module = {p: m for m, p in module_index.items()}
     namespace_packages = _build_namespace_packages(module_index)
     graph = DependencyGraph(
         root=root,
@@ -379,7 +407,7 @@ def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMa
 
         for imp in symbol_map.imports:
             targets, is_external = _resolve_import_targets(
-                f, imp, root, module_index, namespace_packages, nodes, src_layout
+                f, imp, root, module_index, file_to_module, namespace_packages, nodes, src_layout
             )
             mod_name = _format_import_module(imp)
             if not targets:
@@ -408,6 +436,7 @@ def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMa
                         )
                     )
 
+    graph._ensure_edge_indexes()
     return graph
 
 
