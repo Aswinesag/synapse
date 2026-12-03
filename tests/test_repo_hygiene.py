@@ -22,3 +22,29 @@ def test_no_pyc_files_tracked_in_git() -> None:
     )
     tracked = [line for line in res.stdout.splitlines() if line.strip()]
     assert tracked == [], f"Compiled bytecode tracked in git: {tracked}"
+
+
+def test_license_and_packaging_metadata_present() -> None:
+    license_file = REPO_ROOT / "LICENSE"
+    assert license_file.exists(), "Missing LICENSE file"
+    assert "MIT License" in license_file.read_text(encoding="utf-8")
+
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'license = "MIT"' in pyproject
+    assert 'license-files = ["LICENSE"]' in pyproject
+    assert "classifiers = [" in pyproject
+
+
+def test_readme_documents_cli_flags_and_behavior() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "--symbols",
+        "--format",
+        "--exclude-type-checking",
+        "--no-cache",
+        "--json",
+        "--version",
+        "tiktoken",
+        ".synapse/",
+    ):
+        assert token in readme, f"README.md missing documentation for {token!r}"
