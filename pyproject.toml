@@ -17,8 +17,16 @@ dependencies = [
     "tiktoken>=0.5",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
 [project.scripts]
 synapse = "synapse.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["synapse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
