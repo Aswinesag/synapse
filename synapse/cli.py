@@ -16,7 +16,10 @@ file.py > context.txt` (or piping into another tool) clean.
 
 from __future__ import annotations
 
+import json
 import sys
+import xml.etree.ElementTree as ET
+from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
 from typing import Optional
 
@@ -30,6 +33,35 @@ from synapse.symbols import extract_symbol_chain
 from synapse.tokens import compute_chain_tokens, compute_sources_tokens
 
 app = typer.Typer(help="synapse: surgical dependency-chain extraction for AI coding agents.")
+
+VALID_PACK_FORMATS = ("text", "markdown", "xml", "json")
+
+
+def _get_version() -> str:
+    try:
+        return pkg_version("synapse-cli")
+    except PackageNotFoundError:
+        return "0.1.0"
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"synapse {_get_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show version and exit.",
+    ),
+) -> None:
+    """synapse CLI root callback."""
 
 
 def _configure_stdio() -> None:
@@ -47,10 +79,86 @@ def _err(msg: str) -> None:
     typer.secho(msg, err=True)
 
 
+def _format_packed_output(
+    output_format: str,
+    root: Path,
+    target: Path,
+    depth: int,
+    truncated: bool,
+    report,
+    symbol_labels: dict[Path, list[str]],
+) -> str:
+    """Render packed chain sources in the requested format."""
+    if output_format == "text":
+        parts = [
+            f"# ===== FILE: {f.file.relative_to(root)} (depth={f.depth}) =====\n{f.stripped_source}"
+            for f in report.files
+        ]
+        return "\n\n".join(parts)
+
+    if output_format == "markdown":
+        blocks = []
+        for f in report.files:
+            rel = f.file.relative_to(root).as_posix()
+            fence = "````" if "```" in f.stripped_source else "```"
+            blocks.append(f"### `{rel}` (depth={f.depth})\n\n{fence}python\n{f.stripped_source}\n{fence}")
+        return "\n\n".join(blocks)
+
+    if output_format == "xml":
+        root_el = ET.Element(
+            "synapse_pack",
+            {
+                "target": target.relative_to(root).as_posix(),
+                "depth": str(depth),
+                "total_stripped": str(report.total_stripped),
+                "total_raw": str(report.total_raw),
+                "truncated": str(truncated).lower(),
+            },
+        )
+        for f in report.files:
+            attrs = {
+                "path": f.file.relative_to(root).as_posix(),
+                "depth": str(f.depth),
+                "stripped_tokens": str(f.stripped_tokens.count),
+                "raw_tokens": str(f.raw_tokens.count),
+            }
+            if f.file in symbol_labels:
+                attrs["symbols"] = ",".join(symbol_labels[f.file])
+            el = ET.SubElement(root_el, "file", attrs)
+            el.text = f.stripped_source
+        ET.indent(root_el)
+        return ET.tostring(root_el, encoding="unicode")
+
+    if output_format == "json":
+        payload = {
+            "target": target.relative_to(root).as_posix(),
+            "depth": depth,
+            "total_raw": report.total_raw,
+            "total_stripped": report.total_stripped,
+            "truncated": truncated,
+            "approximate": report.any_approximate,
+            "files": [
+                {
+                    "path": f.file.relative_to(root).as_posix(),
+                    "depth": f.depth,
+                    "raw_tokens": f.raw_tokens.count,
+                    "stripped_tokens": f.stripped_tokens.count,
+                    **({"symbols": symbol_labels[f.file]} if f.file in symbol_labels else {}),
+                    "content": f.stripped_source,
+                }
+                for f in report.files
+            ],
+        }
+        return json.dumps(payload, indent=2)
+
+    raise ValueError(f"Unsupported format: {output_format}")
+
+
 @app.command()
 def map(
     root: Path = typer.Argument(Path("."), help="Repo root to scan."),
     no_cache: bool = typer.Option(False, "--no-cache", help="Force a full re-parse, ignoring the cache."),
+    json_output: bool = typer.Option(False, "--json", help="Print structural summary as JSON."),
 ) -> None:
     """Scan a repository and print a structural summary (files, edges, errors)."""
     _configure_stdio()
@@ -70,6 +178,24 @@ def map(
     parse_errors = [(p, m.parse_error) for p, m in graph.nodes.items() if m.parse_error]
     local_edges = [e for e in graph.edges if not e.is_external]
     external_edges = [e for e in graph.edges if e.is_external]
+
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "root": str(root),
+                    "files_scanned": len(graph.nodes),
+                    "local_edges": len(local_edges),
+                    "external_imports": len(external_edges),
+                    "parse_errors": [
+                        {"path": p.relative_to(root).as_posix(), "error": err}
+                        for p, err in parse_errors
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return
 
     typer.secho(f"synapse map: {root}", bold=True)
     typer.echo(f"  files scanned:     {len(graph.nodes)}")
@@ -91,6 +217,7 @@ def pack(
     budget: Optional[int] = typer.Option(None, "--budget", "-b", help="Token budget; warns if exceeded."),
     output: str = typer.Option("stdout", "--output", "-o", help="stdout | clipboard | file"),
     out_file: Optional[Path] = typer.Option(None, "--out-file", help="Path to write when --output file."),
+    output_format: str = typer.Option("text", "--format", "-f", help="text | markdown | xml | json"),
     strip_comments: bool = typer.Option(True, "--strip-comments/--keep-comments"),
     strip_docstrings: bool = typer.Option(True, "--strip-docstrings/--keep-docstrings"),
     strip_blank_lines: bool = typer.Option(True, "--strip-blank/--keep-blank"),
@@ -113,6 +240,9 @@ def pack(
         raise typer.Exit(code=1)
     if budget is not None and budget < 0:
         _err("Error: --budget must be >= 0")
+        raise typer.Exit(code=1)
+    if output_format not in VALID_PACK_FORMATS:
+        _err(f"Error: unknown --format value '{output_format}' (expected {'|'.join(VALID_PACK_FORMATS)})")
         raise typer.Exit(code=1)
 
     root = root.resolve()
@@ -215,13 +345,15 @@ def pack(
     if report.over_budget:
         _err(f"  ⚠ OVER BUDGET by {report.total_stripped - report.budget} tokens")
 
-    # Build the actual packed content reusing stripped sources computed above.
-    packed_parts = []
-    for f in report.files:
-        rel = f.file.relative_to(root)
-        packed_parts.append(f"# ===== FILE: {rel} (depth={f.depth}) =====\n{f.stripped_source}")
-
-    packed_content = "\n\n".join(packed_parts)
+    packed_content = _format_packed_output(
+        output_format=output_format,
+        root=root,
+        target=target,
+        depth=depth,
+        truncated=truncated,
+        report=report,
+        symbol_labels=symbol_labels,
+    )
 
     if output == "stdout":
         typer.echo(packed_content)

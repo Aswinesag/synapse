@@ -165,3 +165,55 @@ def test_cli_pack_symbols_flag_slices_unused_definitions(tmp_path: Path) -> None
     assert res_sym.exit_code == 0
     assert "def used_fn():" in res_sym.stdout
     assert "huge_unused_fn" not in res_sym.stdout
+
+
+def test_cli_version_flag() -> None:
+    for flag in ("--version", "-V"):
+        res = runner.invoke(app, [flag])
+        assert res.exit_code == 0
+        assert "synapse" in res.stdout
+        assert "0." in res.stdout
+
+
+def test_cli_pack_output_formats(tmp_path: Path) -> None:
+    import json
+    import xml.etree.ElementTree as ET
+
+    (tmp_path / "dep.py").write_text("VAL = 'a < b & c'\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("from dep import VAL\n", encoding="utf-8")
+    base_args = ["pack", str(tmp_path / "main.py"), "--root", str(tmp_path), "--no-cache"]
+
+    res_md = runner.invoke(app, [*base_args, "--format", "markdown"])
+    assert res_md.exit_code == 0
+    assert "```python" in res_md.stdout
+    assert "dep.py" in res_md.stdout
+
+    res_xml = runner.invoke(app, [*base_args, "--format", "xml"])
+    assert res_xml.exit_code == 0
+    root_el = ET.fromstring(res_xml.stdout)
+    assert root_el.tag == "synapse_pack"
+    file_els = root_el.findall("file")
+    assert [el.attrib["path"] for el in file_els] == ["main.py", "dep.py"]
+    assert "a < b & c" in (file_els[1].text or "")
+
+    res_json = runner.invoke(app, [*base_args, "--format", "json"])
+    assert res_json.exit_code == 0
+    data = json.loads(res_json.stdout)
+    assert data["target"] == "main.py"
+    assert [f["path"] for f in data["files"]] == ["main.py", "dep.py"]
+    assert data["total_stripped"] > 0
+
+    res_bad = runner.invoke(app, [*base_args, "--format", "yaml"])
+    assert res_bad.exit_code == 1
+
+
+def test_cli_map_json() -> None:
+    import json
+
+    res = runner.invoke(app, ["map", str(DEMO_REPO), "--no-cache", "--json"])
+    assert res.exit_code == 0
+    data = json.loads(res.stdout)
+    assert data["files_scanned"] >= 5
+    assert data["local_edges"] >= 3
+    assert data["external_imports"] >= 1
+    assert data["parse_errors"] == []
