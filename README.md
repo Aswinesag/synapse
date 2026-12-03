@@ -11,7 +11,7 @@ counts so you know exactly what you're spending.
 ## Install
 
 ```bash
-pip install synapse-cli
+pip install synapse-ast
 ```
 
 For local development with tests:

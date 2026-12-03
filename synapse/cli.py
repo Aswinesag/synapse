@@ -39,7 +39,7 @@ VALID_PACK_FORMATS = ("text", "markdown", "xml", "json")
 
 def _get_version() -> str:
     try:
-        return pkg_version("synapse-cli")
+        return pkg_version("synapse-ast")
     except PackageNotFoundError:
         return "0.1.0"
 

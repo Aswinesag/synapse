@@ -3,7 +3,7 @@ requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [project]
-name = "synapse-cli"
+name = "synapse-ast"
 version = "0.1.0"
 description = "AST-driven dependency tracer and token calculator for AI-assisted coding workflows."
 readme = "README.md"
