@@ -133,15 +133,8 @@ def extract_chain(graph: DependencyGraph, target: str | Path, max_depth: int = 2
 
 def _external_modules_for(graph: DependencyGraph, file_path: Path) -> list[str]:
     """Collect the distinct external (non-local) module names a file imports."""
-    symbol_map = graph.nodes.get(file_path)
-    if symbol_map is None or symbol_map.parse_error:
-        return []
     seen: list[str] = []
-    for imp in symbol_map.imports:
-        edge_matches = [
-            e for e in graph.edges_from(file_path)
-            if e.is_external and e.lineno == imp.lineno
-        ]
-        if edge_matches and imp.module not in seen:
-            seen.append(imp.module)
+    for edge in graph.edges_from(file_path):
+        if edge.is_external and edge.module_name and edge.module_name not in seen:
+            seen.append(edge.module_name)
     return seen

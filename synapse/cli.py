@@ -26,9 +26,21 @@ from synapse.cache import build_dependency_graph_cached
 from synapse.chain import extract_chain
 from synapse.clipboard import copy_to_clipboard
 from synapse.graph import build_dependency_graph
+from synapse.parser import read_python_source
 from synapse.tokens import compute_chain_tokens, strip_source
 
 app = typer.Typer(help="synapse: surgical dependency-chain extraction for AI coding agents.")
+
+
+def _configure_stdio() -> None:
+    """Prevent UnicodeEncodeError crashes on legacy Windows console encodings (e.g. cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
 
 
 def _err(msg: str) -> None:
@@ -41,6 +53,7 @@ def map(
     no_cache: bool = typer.Option(False, "--no-cache", help="Force a full re-parse, ignoring the cache."),
 ) -> None:
     """Scan a repository and print a structural summary (files, edges, errors)."""
+    _configure_stdio()
     root = root.resolve()
     if not root.exists():
         _err(f"Error: path does not exist: {root}")
@@ -84,8 +97,21 @@ def pack(
     no_cache: bool = typer.Option(False, "--no-cache", help="Force a full re-parse, ignoring the cache."),
 ) -> None:
     """Extract a surgical dependency chain from a target file and output packed source."""
+    _configure_stdio()
+    if depth < 0:
+        _err("Error: --depth must be >= 0")
+        raise typer.Exit(code=1)
+    if budget is not None and budget < 0:
+        _err("Error: --budget must be >= 0")
+        raise typer.Exit(code=1)
+
     root = root.resolve()
-    target = target if target.is_absolute() else (root / target).resolve()
+    if target.is_absolute():
+        target = target.resolve()
+    elif target.exists():
+        target = target.resolve()
+    else:
+        target = (root / target).resolve()
 
     if not target.exists():
         _err(f"Error: target file does not exist: {target}")
@@ -106,6 +132,10 @@ def pack(
         _err(f"Error: target file not found under repo root during scan: {target}")
         _err(f"(root scanned was: {root})")
         raise typer.Exit(code=1)
+
+    target_map = graph.nodes[target]
+    if target_map.parse_error:
+        _err(f"Warning: target has a parse error ({target_map.parse_error}); dependencies could not be traced.")
 
     try:
         chain = extract_chain(graph, target, max_depth=depth)
@@ -148,8 +178,8 @@ def pack(
     packed_parts = []
     for f in report.files:
         try:
-            source = f.file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            source = read_python_source(f.file)
+        except (OSError, UnicodeDecodeError, SyntaxError, LookupError):
             continue
         content = strip_source(
             source,
@@ -174,7 +204,12 @@ def pack(
         if out_file is None:
             _err("Error: --output file requires --out-file <path>")
             raise typer.Exit(code=1)
-        out_file.write_text(packed_content, encoding="utf-8")
+        try:
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(packed_content, encoding="utf-8")
+        except OSError as e:
+            _err(f"Error: could not write to {out_file}: {e}")
+            raise typer.Exit(code=1)
         _err(f"Written to {out_file.resolve()}")
     else:
         _err(f"Error: unknown --output value '{output}' (expected stdout|clipboard|file)")

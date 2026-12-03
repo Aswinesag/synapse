@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from synapse.chain import DependencyChain
+from synapse.parser import read_python_source
 
 TOKEN_ENCODING_NAME = "cl100k_base"
 
@@ -122,7 +123,7 @@ def strip_source(
 def _blank_comment_spans(source: str, lines: list[str]) -> list[str]:
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except tokenize.TokenizeError:
+    except (tokenize.TokenError, IndentationError):
         return lines  # if tokenizing fails, leave source untouched rather than corrupt it
 
     lines = lines.copy()
@@ -133,10 +134,18 @@ def _blank_comment_spans(source: str, lines: list[str]) -> list[str]:
             idx = start_line - 1
             if start_line == end_line:
                 line = lines[idx]
-                lines[idx] = line[:start_col] + line[end_col:]
+                lines[idx] = line[:start_col].rstrip() + line[end_col:]
             # Comments are always single-line in Python's tokenizer, so no
             # multi-line case exists here — unlike strings/docstrings below.
     return lines
+
+
+def _slice_utf8_prefix(line: str, byte_offset: int) -> str:
+    return line.encode("utf-8")[:byte_offset].decode("utf-8", errors="ignore")
+
+
+def _slice_utf8_suffix(line: str, byte_offset: int) -> str:
+    return line.encode("utf-8")[byte_offset:].decode("utf-8", errors="ignore")
 
 
 def _blank_docstring_spans(source: str, lines: list[str]) -> list[str]:
@@ -164,11 +173,38 @@ def _blank_docstring_spans(source: str, lines: list[str]) -> list[str]:
         if not is_docstring:
             continue
         start_line = first.lineno
-        end_line = getattr(first, "end_lineno", start_line)
-        for line_no in range(start_line, end_line + 1):
+        end_line = getattr(first, "end_lineno", start_line) or start_line
+        start_idx = start_line - 1
+        end_idx = end_line - 1
+        if not (0 <= start_idx < len(lines) and 0 <= end_idx < len(lines)):
+            continue
+
+        col_offset = getattr(first, "col_offset", 0)
+        end_col_offset = getattr(first, "end_col_offset", None)
+
+        if start_line == end_line and end_col_offset is not None:
+            line = lines[start_idx]
+            prefix = _slice_utf8_prefix(line, col_offset)
+            suffix = _slice_utf8_suffix(line, end_col_offset)
+            if prefix.strip() == "" and suffix.strip() == "":
+                lines[start_idx] = ""
+            else:
+                # Preserve surrounding code on single-line definitions (e.g. `def f(): """doc"""; return 1`).
+                if suffix.lstrip().startswith(";"):
+                    suffix = suffix.lstrip()[1:]
+                lines[start_idx] = prefix.rstrip(" ") + (" " + suffix.lstrip(" ") if suffix.strip() else suffix)
+            continue
+
+        prefix = _slice_utf8_prefix(lines[start_idx], col_offset)
+        lines[start_idx] = "" if prefix.strip() == "" else prefix.rstrip() + "\n"
+        for line_no in range(start_line + 1, end_line):
             idx = line_no - 1
-            if 0 <= idx < len(lines):
-                lines[idx] = ""
+            lines[idx] = ""
+        if end_col_offset is not None:
+            suffix = _slice_utf8_suffix(lines[end_idx], end_col_offset)
+            lines[end_idx] = "" if suffix.strip() == "" else suffix
+        else:
+            lines[end_idx] = ""
     return lines
 
 
@@ -224,8 +260,8 @@ def compute_chain_tokens(
 
     for node in chain.nodes:
         try:
-            source = node.file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            source = read_python_source(node.file)
+        except (OSError, UnicodeDecodeError, SyntaxError, LookupError):
             continue  # unreadable file: skip rather than crash the whole report
 
         raw = count_tokens(source)

@@ -54,3 +54,20 @@ def test_parse_lazy_and_conditional_imports(tmp_path: Path) -> None:
     assert smap.parse_error is None
     modules = {i.module for i in smap.imports}
     assert modules == {"json", "orjson"}
+
+
+def test_parse_utf8_bom_file(tmp_path: Path) -> None:
+    f = tmp_path / "with_bom.py"
+    f.write_bytes(b"\xef\xbb\xbfimport os\n\ndef greet():\n    return 'hi'\n")
+    smap = parse_file(f)
+    assert smap.parse_error is None
+    assert [i.module for i in smap.imports] == ["os"]
+    assert [d.name for d in smap.definitions] == ["greet"]
+
+
+def test_parse_pep263_coding_cookie_latin1(tmp_path: Path) -> None:
+    f = tmp_path / "latin1.py"
+    f.write_bytes(b"# -*- coding: latin-1 -*-\n# caf\xe9\nimport sys\n")
+    smap = parse_file(f)
+    assert smap.parse_error is None
+    assert [i.module for i in smap.imports] == ["sys"]

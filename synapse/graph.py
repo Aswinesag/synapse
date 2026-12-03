@@ -41,6 +41,7 @@ class Edge:
     imported_names: list[str]  # symbols imported, e.g. ["helpers"] or [] for whole-module import
     is_external: bool          # True = stdlib/third-party, not traced further
     lineno: int
+    module_name: str = ""      # normalized import target for diagnostics (e.g. "requests", ".missing")
 
 
 @dataclass
@@ -71,16 +72,24 @@ def discover_python_files(root: str | Path, ignore_dirs: set[str] | None = None)
     root = Path(root).resolve()
     ignore = ignore_dirs if ignore_dirs is not None else DEFAULT_IGNORE_DIRS
     results: list[Path] = []
+    visited_dirs: set[Path] = {root}
 
     def walk(dir_path: Path) -> None:
         try:
             entries = list(dir_path.iterdir())
-        except PermissionError:
+        except OSError:
             return
         for entry in entries:
             if entry.is_dir():
                 if entry.name in ignore:
                     continue
+                try:
+                    resolved_dir = entry.resolve()
+                except OSError:
+                    continue
+                if resolved_dir in visited_dirs:
+                    continue
+                visited_dirs.add(resolved_dir)
                 walk(entry)
             elif entry.is_file() and entry.suffix == ".py":
                 results.append(entry)
@@ -204,6 +213,18 @@ def _resolve_import(
     return None
 
 
+def _format_import_module(imp: ImportRecord) -> str:
+    """Return a non-empty module identifier for an ImportRecord."""
+    if not imp.is_relative:
+        return imp.module
+    prefix = "." * imp.level
+    if imp.module:
+        return f"{prefix}{imp.module}"
+    if imp.names:
+        return f"{prefix}{imp.names[0]}"
+    return prefix
+
+
 def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMap]) -> DependencyGraph:
     """
     Build a DependencyGraph from an ALREADY-PARSED set of files.
@@ -233,6 +254,7 @@ def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMa
                     imported_names=list(imp.names),
                     is_external=resolved is None,
                     lineno=imp.lineno,
+                    module_name=_format_import_module(imp),
                 )
             )
 

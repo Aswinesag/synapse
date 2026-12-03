@@ -47,3 +47,23 @@ def test_extract_chain_missing_target_raises(tmp_path: Path) -> None:
     graph = build_dependency_graph(tmp_path)
     with pytest.raises(ValueError, match="Target file not found"):
         extract_chain(graph, tmp_path / "missing.py")
+
+
+def test_external_deps_excludes_same_line_local_import(tmp_path: Path) -> None:
+    (tmp_path / "local_mod.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("import local_mod, requests\n", encoding="utf-8")
+
+    graph = build_dependency_graph(tmp_path)
+    chain = extract_chain(graph, tmp_path / "main.py", max_depth=1)
+    assert chain.nodes[0].external_deps == ["requests"]
+
+
+def test_external_deps_relative_namespace_import_not_empty_string(tmp_path: Path) -> None:
+    pkg = tmp_path / "nspkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("from . import missing\n", encoding="utf-8")
+
+    graph = build_dependency_graph(tmp_path)
+    chain = extract_chain(graph, pkg / "a.py", max_depth=1)
+    assert "" not in chain.nodes[0].external_deps
+    assert chain.nodes[0].external_deps == [".missing"]

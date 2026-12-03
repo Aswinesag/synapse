@@ -16,6 +16,7 @@ and does NOT compute tokens (Phase 4). It only builds the raw symbol map.
 from __future__ import annotations
 
 import ast
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -69,6 +70,12 @@ def _get_docstring(node: ast.AST) -> str | None:
     return doc
 
 
+def read_python_source(path: str | Path) -> str:
+    """Read a Python source file honoring UTF-8 BOMs and PEP 263 coding cookies."""
+    with tokenize.open(path) as f:
+        return f.read()
+
+
 def parse_file(path: str | Path) -> FileSymbolMap:
     """
     Parse a single Python file and extract its import + definition symbol map.
@@ -79,9 +86,11 @@ def parse_file(path: str | Path) -> FileSymbolMap:
     """
     path = Path(path)
     try:
-        source = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
+        source = read_python_source(path)
+    except (OSError, UnicodeDecodeError, LookupError) as e:
         return FileSymbolMap(path=path, parse_error=f"read_error: {e}")
+    except SyntaxError as e:
+        return FileSymbolMap(path=path, parse_error=f"syntax_error: {e}")
 
     try:
         tree = ast.parse(source, filename=str(path))
