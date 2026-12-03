@@ -71,3 +71,32 @@ def test_parse_pep263_coding_cookie_latin1(tmp_path: Path) -> None:
     smap = parse_file(f)
     assert smap.parse_error is None
     assert [i.module for i in smap.imports] == ["sys"]
+
+
+def test_parse_type_checking_imports_tagged(tmp_path: Path) -> None:
+    f = tmp_path / "tc.py"
+    f.write_text(
+        "import typing\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from heavy import A\n"
+        "else:\n"
+        "    import runtime_fallback\n"
+        "if typing.TYPE_CHECKING:\n"
+        "    import only_types\n",
+        encoding="utf-8",
+    )
+    smap = parse_file(f)
+    assert smap.parse_error is None
+    by_mod = {i.module: i.is_type_checking for i in smap.imports}
+    assert by_mod["typing"] is False
+    assert by_mod["heavy"] is True
+    assert by_mod["runtime_fallback"] is False
+    assert by_mod["only_types"] is True
+
+
+def test_parse_extracts_all_exports(tmp_path: Path) -> None:
+    f = tmp_path / "__init__.py"
+    f.write_text('from .a import Foo\n__all__ = ["Foo", "bar"]\n', encoding="utf-8")
+    smap = parse_file(f)
+    assert smap.all_exports == ["Foo", "bar"]

@@ -42,6 +42,7 @@ class Edge:
     is_external: bool          # True = stdlib/third-party, not traced further
     lineno: int
     module_name: str = ""      # normalized import target for diagnostics (e.g. "requests", ".missing")
+    is_type_checking: bool = False  # True if edge originates inside `if TYPE_CHECKING:`
 
 
 @dataclass
@@ -52,6 +53,7 @@ class DependencyGraph:
     nodes: dict[Path, FileSymbolMap] = field(default_factory=dict)
     edges: list[Edge] = field(default_factory=list)
     module_index: dict[str, Path] = field(default_factory=dict)
+    namespace_packages: set[str] = field(default_factory=set)
 
     def edges_from(self, file_path: Path) -> list[Edge]:
         return [e for e in self.edges if e.from_file == file_path]
@@ -98,19 +100,31 @@ def discover_python_files(root: str | Path, ignore_dirs: set[str] | None = None)
     return sorted(results)
 
 
-def _file_to_module_path(file_path: Path, root: Path) -> str:
+def _detect_src_layout(root: Path, files: list[Path]) -> bool:
+    """Return True if repo uses a `src/` layout (non-package `src/` directory containing Python files)."""
+    src_dir = root / "src"
+    if not src_dir.is_dir() or (src_dir / "__init__.py").exists():
+        return False
+    return any(f.relative_to(root).parts[:1] == ("src",) for f in files)
+
+
+def _rel_parts_for_module(file_path: Path, root: Path, src_layout: bool) -> list[str]:
+    """Return relative path parts, stripping leading `src` for src-layout packages."""
+    parts = list(file_path.relative_to(root).parts)
+    if src_layout and len(parts) > 1 and parts[0] == "src":
+        return parts[1:]
+    return parts
+
+
+def _file_to_module_path(file_path: Path, root: Path, src_layout: bool = False) -> str:
     """
-    Convert a file path to its dotted module path relative to root.
+    Convert a file path to its dotted module path relative to root (or root/src).
 
     e.g. root/pkg/sub/mod.py         -> "pkg.sub.mod"
          root/pkg/sub/__init__.py    -> "pkg.sub"        (package itself, not "pkg.sub.__init__")
          root/standalone.py          -> "standalone"
-
-    This mirrors how Python's import system treats __init__.py as the
-    package's own namespace rather than a submodule.
     """
-    rel = file_path.relative_to(root)
-    parts = list(rel.parts)
+    parts = _rel_parts_for_module(file_path, root, src_layout)
     if parts[-1] == "__init__.py":
         parts = parts[:-1]
     else:
@@ -118,48 +132,47 @@ def _file_to_module_path(file_path: Path, root: Path) -> str:
     return ".".join(parts)
 
 
-def build_module_index(root: Path, files: list[Path]) -> dict[str, Path]:
+def build_module_index(root: Path, files: list[Path], src_layout: bool | None = None) -> dict[str, Path]:
     """Map every discoverable dotted module path -> its file path."""
+    if src_layout is None:
+        src_layout = _detect_src_layout(root, files)
     index: dict[str, Path] = {}
     for f in files:
-        module_path = _file_to_module_path(f, root)
+        module_path = _file_to_module_path(f, root, src_layout=src_layout)
         if module_path:  # skip the pathological empty case
             index[module_path] = f
     return index
 
 
-def _importing_file_package(file_path: Path, root: Path) -> list[str]:
+def _build_namespace_packages(module_index: dict[str, Path]) -> set[str]:
+    """Identify dotted package prefixes that exist on disk without an `__init__.py`."""
+    ns: set[str] = set()
+    for mod in module_index:
+        parts = mod.split(".")
+        for i in range(1, len(parts)):
+            prefix = ".".join(parts[:i])
+            if prefix not in module_index:
+                ns.add(prefix)
+    return ns
+
+
+def _importing_file_package(file_path: Path, root: Path, src_layout: bool = False) -> list[str]:
     """
     Get the package path (as list of parts) that `file_path` resides in,
     used as the anchor for resolving relative imports.
-
-    If file_path is itself a package's __init__.py, its own package IS
-    its directory. Otherwise, its package is its parent directory.
     """
-    rel = file_path.relative_to(root)
-    parts = list(rel.parts)
-    if parts[-1] == "__init__.py":
-        return parts[:-1]
-    return parts[:-1]  # drop filename, keep containing directory chain
+    parts = _rel_parts_for_module(file_path, root, src_layout)
+    return parts[:-1]  # drop filename (or __init__.py), keep containing directory chain
 
 
 def _resolve_relative_import(
-    file_path: Path, imp: ImportRecord, root: Path
+    file_path: Path, imp: ImportRecord, root: Path, src_layout: bool = False
 ) -> str | None:
     """
     Resolve a relative import (level > 0) to an absolute dotted module path,
     anchored at the importing file's package.
-
-    level=1 ("from . import x")   -> anchor at the file's own package
-    level=2 ("from .. import x")  -> anchor one package up
-    etc.
-
-    Returns None if the relative import climbs above the repo root
-    (which means it's resolving outside what we can see — e.g. importing
-    from an installed package that happens to sit above root, or a
-    malformed relative import).
     """
-    package_parts = _importing_file_package(file_path, root)
+    package_parts = _importing_file_package(file_path, root, src_layout=src_layout)
 
     # level=1 means "current package" -> climb 0 extra levels from package_parts
     climb = imp.level - 1
@@ -174,36 +187,24 @@ def _resolve_relative_import(
 
 
 def _resolve_import(
-    file_path: Path, imp: ImportRecord, root: Path, module_index: dict[str, Path]
+    file_path: Path,
+    imp: ImportRecord,
+    root: Path,
+    module_index: dict[str, Path],
+    src_layout: bool = False,
 ) -> Path | None:
     """
-    Resolve a single ImportRecord to a local file path, or None if it's
-    external (not found in this repo's module index).
-
-    Resolution order per import, mirroring Python's OWN precedence:
-      1. For `from X import Y` style, Y is checked as a submodule of X FIRST
-         (e.g. `from pkg import utils` where pkg/utils.py exists) — this is
-         what Python's import system actually does: it tries to import
-         X.Y as a module before falling back to "Y is an attribute defined
-         inside X's __init__.py".
-      2. Only if no submodule match exists do we fall back to the bare
-         module/package path itself (covers `import pkg.sub` with no
-         `import ... from`, or re-exported names living in __init__.py
-         that we can't further resolve at this phase).
-
-    Bug history: an earlier version checked the bare module path FIRST,
-    which meant `from . import core` (a submodule) incorrectly resolved
-    to the package's __init__.py instead of core.py. Order matters here.
+    Resolve a single ImportRecord to its primary local file path, or None if not found.
     """
     if imp.is_relative:
-        dotted = _resolve_relative_import(file_path, imp, root)
+        dotted = _resolve_relative_import(file_path, imp, root, src_layout=src_layout)
         if dotted is None:
             return None
-        submodule_candidates = [f"{dotted}.{name}" if dotted else name for name in imp.names]
+        submodule_candidates = [f"{dotted}.{name}" if dotted else name for name in imp.names if name != "*"]
         candidates = submodule_candidates + [dotted]
     else:
         submodule_candidates = [
-            f"{imp.module}.{name}" if imp.module else name for name in imp.names
+            f"{imp.module}.{name}" if imp.module else name for name in imp.names if name != "*"
         ]
         candidates = submodule_candidates + [imp.module]
 
@@ -211,6 +212,130 @@ def _resolve_import(
         if candidate in module_index:
             return module_index[candidate]
     return None
+
+
+def _ancestor_init_files(
+    source_file: Path,
+    target_file: Path,
+    root: Path,
+    module_index: dict[str, Path],
+    nodes: dict[Path, FileSymbolMap],
+    src_layout: bool,
+) -> list[Path]:
+    """Return non-empty ancestor `__init__.py` files executed before importing `target_file`."""
+    dotted = _file_to_module_path(target_file, root, src_layout=src_layout)
+    parts = dotted.split(".")
+    ancestors: list[Path] = []
+    for i in range(1, len(parts)):
+        anc_dotted = ".".join(parts[:i])
+        anc_file = module_index.get(anc_dotted)
+        if anc_file is None or anc_file == source_file or anc_file == target_file:
+            continue
+        anc_map = nodes.get(anc_file)
+        if anc_map is not None and anc_map.has_code:
+            ancestors.append(anc_file)
+    return ancestors
+
+
+def _follow_reexports(
+    init_file: Path,
+    symbol_names: list[str],
+    root: Path,
+    module_index: dict[str, Path],
+    nodes: dict[Path, FileSymbolMap],
+    src_layout: bool,
+    visited: set[tuple[Path, str]] | None = None,
+) -> list[Path]:
+    """Trace names imported from an `__init__.py` to the submodules that define/re-export them."""
+    if visited is None:
+        visited = set()
+    init_map = nodes.get(init_file)
+    if init_map is None or init_map.parse_error:
+        return []
+
+    init_dotted = _file_to_module_path(init_file, root, src_layout=src_layout)
+    if symbol_names == ["*"]:
+        if init_map.all_exports is not None:
+            requested = list(init_map.all_exports)
+        else:
+            requested = [
+                (i.alias or n)
+                for i in init_map.imports
+                for n in i.names
+                if n != "*" and not (i.alias or n).startswith("_")
+            ]
+    else:
+        requested = [n for n in symbol_names if n != "*"]
+
+    targets: list[Path] = []
+    for sym in requested:
+        key = (init_file, sym)
+        if key in visited:
+            continue
+        visited.add(key)
+
+        # Direct submodule under package (e.g. __all__ = ["sub"] where pkg/sub.py exists)
+        sub_mod = f"{init_dotted}.{sym}" if init_dotted else sym
+        if sub_mod in module_index:
+            sub_file = module_index[sub_mod]
+            if sub_file not in targets:
+                targets.append(sub_file)
+            continue
+
+        # Re-exported from an import statement inside __init__.py
+        for re_imp in init_map.imports:
+            exported_names = [re_imp.alias or n for n in re_imp.names]
+            if sym not in exported_names:
+                continue
+            resolved = _resolve_import(init_file, re_imp, root, module_index, src_layout=src_layout)
+            if resolved is None:
+                continue
+            if resolved not in targets:
+                targets.append(resolved)
+            if resolved.name == "__init__.py" and resolved != init_file:
+                for deeper in _follow_reexports(resolved, [sym], root, module_index, nodes, src_layout, visited):
+                    if deeper not in targets:
+                        targets.append(deeper)
+    return targets
+
+
+def _resolve_import_targets(
+    file_path: Path,
+    imp: ImportRecord,
+    root: Path,
+    module_index: dict[str, Path],
+    namespace_packages: set[str],
+    nodes: dict[Path, FileSymbolMap],
+    src_layout: bool,
+) -> tuple[list[Path], bool]:
+    """
+    Resolve an ImportRecord into `(local_target_files, is_external)`.
+    Namespace-package imports return `([], False)`.
+    """
+    if imp.is_relative:
+        base_dotted = _resolve_relative_import(file_path, imp, root, src_layout=src_layout)
+        if base_dotted is None:
+            return [], True
+    else:
+        base_dotted = imp.module
+
+    primary = _resolve_import(file_path, imp, root, module_index, src_layout=src_layout)
+    if primary is None:
+        if not imp.names and base_dotted in namespace_packages:
+            return [], False
+        return [], True
+
+    targets: list[Path] = [primary]
+    for anc in _ancestor_init_files(file_path, primary, root, module_index, nodes, src_layout):
+        if anc not in targets:
+            targets.append(anc)
+
+    if primary.name == "__init__.py" and imp.names and primary == module_index.get(base_dotted):
+        for re_target in _follow_reexports(primary, imp.names, root, module_index, nodes, src_layout):
+            if re_target not in targets:
+                targets.append(re_target)
+
+    return targets, False
 
 
 def _format_import_module(imp: ImportRecord) -> str:
@@ -237,8 +362,15 @@ def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMa
     why it's safe to always re-run this in full even when parsing was
     skipped for most files via cache.
     """
-    module_index = build_module_index(root, files)
-    graph = DependencyGraph(root=root, module_index=module_index, nodes=dict(nodes))
+    src_layout = _detect_src_layout(root, files)
+    module_index = build_module_index(root, files, src_layout=src_layout)
+    namespace_packages = _build_namespace_packages(module_index)
+    graph = DependencyGraph(
+        root=root,
+        module_index=module_index,
+        namespace_packages=namespace_packages,
+        nodes=dict(nodes),
+    )
 
     for f in files:
         symbol_map = nodes[f]
@@ -246,17 +378,35 @@ def assemble_graph(root: Path, files: list[Path], nodes: dict[Path, FileSymbolMa
             continue  # can't extract edges from a file that failed to parse
 
         for imp in symbol_map.imports:
-            resolved = _resolve_import(f, imp, root, module_index)
-            graph.edges.append(
-                Edge(
-                    from_file=f,
-                    to_file=resolved,
-                    imported_names=list(imp.names),
-                    is_external=resolved is None,
-                    lineno=imp.lineno,
-                    module_name=_format_import_module(imp),
-                )
+            targets, is_external = _resolve_import_targets(
+                f, imp, root, module_index, namespace_packages, nodes, src_layout
             )
+            mod_name = _format_import_module(imp)
+            if not targets:
+                graph.edges.append(
+                    Edge(
+                        from_file=f,
+                        to_file=None,
+                        imported_names=list(imp.names),
+                        is_external=is_external,
+                        lineno=imp.lineno,
+                        module_name=mod_name,
+                        is_type_checking=imp.is_type_checking,
+                    )
+                )
+            else:
+                for target_file in targets:
+                    graph.edges.append(
+                        Edge(
+                            from_file=f,
+                            to_file=target_file,
+                            imported_names=list(imp.names),
+                            is_external=False,
+                            lineno=imp.lineno,
+                            module_name=mod_name,
+                            is_type_checking=imp.is_type_checking,
+                        )
+                    )
 
     return graph
 

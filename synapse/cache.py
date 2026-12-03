@@ -57,6 +57,8 @@ def _serialize_symbol_map(fsm: FileSymbolMap, root: Path) -> dict:
         "imports": [asdict(i) for i in fsm.imports],
         "definitions": [asdict(d) for d in fsm.definitions],
         "parse_error": fsm.parse_error,
+        "all_exports": fsm.all_exports,
+        "has_code": fsm.has_code,
     }
 
 
@@ -66,6 +68,8 @@ def _deserialize_symbol_map(data: dict, root: Path) -> FileSymbolMap:
         imports=[ImportRecord(**i) for i in data["imports"]],
         definitions=[DefinitionRecord(**d) for d in data["definitions"]],
         parse_error=data["parse_error"],
+        all_exports=data.get("all_exports"),
+        has_code=data.get("has_code", True),
     )
 
 

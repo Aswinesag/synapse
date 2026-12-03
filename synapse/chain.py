@@ -47,7 +47,12 @@ class DependencyChain:
         return [n.file for n in self.nodes]
 
 
-def extract_chain(graph: DependencyGraph, target: str | Path, max_depth: int = 2) -> DependencyChain:
+def extract_chain(
+    graph: DependencyGraph,
+    target: str | Path,
+    max_depth: int = 2,
+    include_type_checking: bool = True,
+) -> DependencyChain:
     """
     BFS outward from `target` along LOCAL import edges only, up to max_depth.
 
@@ -90,13 +95,20 @@ def extract_chain(graph: DependencyGraph, target: str | Path, max_depth: int = 2
             # We won't expand further from this node, but if it HAS further
             # local edges we didn't explore, flag truncation so the caller
             # knows the chain may be incomplete (not silently partial).
-            if any(not e.is_external for e in graph.edges_from(current)):
+            if any(
+                not e.is_external
+                and e.to_file is not None
+                and (include_type_checking or not e.is_type_checking)
+                for e in graph.edges_from(current)
+            ):
                 truncated = True
             continue
 
         for edge in graph.edges_from(current):
             if edge.is_external or edge.to_file is None:
                 continue  # external deps don't get traversed; recorded separately below
+            if not include_type_checking and edge.is_type_checking:
+                continue
 
             next_file = edge.to_file
             next_depth = depth + 1
@@ -124,17 +136,21 @@ def extract_chain(graph: DependencyGraph, target: str | Path, max_depth: int = 2
                 file=f,
                 depth=visited[f],
                 reached_via=reached_via_map.get(f, []),
-                external_deps=_external_modules_for(graph, f),
+                external_deps=_external_modules_for(graph, f, include_type_checking=include_type_checking),
             )
         )
 
     return DependencyChain(target=target, max_depth=max_depth, nodes=nodes, truncated=truncated)
 
 
-def _external_modules_for(graph: DependencyGraph, file_path: Path) -> list[str]:
+def _external_modules_for(
+    graph: DependencyGraph, file_path: Path, include_type_checking: bool = True
+) -> list[str]:
     """Collect the distinct external (non-local) module names a file imports."""
     seen: list[str] = []
     for edge in graph.edges_from(file_path):
+        if not include_type_checking and edge.is_type_checking:
+            continue
         if edge.is_external and edge.module_name and edge.module_name not in seen:
             seen.append(edge.module_name)
     return seen

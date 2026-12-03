@@ -66,3 +66,55 @@ def test_discover_handles_directory_loop(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(Path, "iterdir", fake_iterdir)
     files = discover_python_files(tmp_path)
     assert [p.relative_to(tmp_path).as_posix() for p in files] == ["a.py", "sub/b.py"]
+
+
+def test_src_layout_resolves_local_imports(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='mypkg'\n", encoding="utf-8")
+    pkg = tmp_path / "src" / "mypkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "utils.py").write_text("def u(): return 1\n", encoding="utf-8")
+    (pkg / "cli.py").write_text("from mypkg.utils import u\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_cli.py").write_text("from mypkg import cli\n", encoding="utf-8")
+
+    graph = build_dependency_graph(tmp_path)
+    cli_path = (pkg / "cli.py").resolve()
+    utils_path = (pkg / "utils.py").resolve()
+    test_path = (tests_dir / "test_cli.py").resolve()
+
+    assert "mypkg.utils" in graph.module_index
+    assert {e.to_file for e in graph.edges_from(cli_path) if not e.is_external} == {utils_path}
+    assert {e.to_file for e in graph.edges_from(test_path) if not e.is_external} == {cli_path}
+
+
+def test_import_abc_pulls_non_empty_ancestor_inits(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "__init__.py").write_text("INIT_A = 1\n", encoding="utf-8")
+    (tmp_path / "a" / "b").mkdir()
+    (tmp_path / "a" / "b" / "__init__.py").write_text("INIT_B = 2\n", encoding="utf-8")
+    (tmp_path / "a" / "b" / "c.py").write_text("VAL = 3\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("import a.b.c\n", encoding="utf-8")
+
+    graph = build_dependency_graph(tmp_path)
+    main = (tmp_path / "main.py").resolve()
+    targets = {e.to_file for e in graph.edges_from(main) if not e.is_external}
+    assert targets == {
+        (tmp_path / "a" / "__init__.py").resolve(),
+        (tmp_path / "a" / "b" / "__init__.py").resolve(),
+        (tmp_path / "a" / "b" / "c.py").resolve(),
+    }
+
+
+def test_namespace_package_bare_import_not_external(tmp_path: Path) -> None:
+    ns = tmp_path / "nspkg"
+    ns.mkdir()
+    (ns / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("import nspkg\nfrom nspkg import mod\n", encoding="utf-8")
+
+    graph = build_dependency_graph(tmp_path)
+    main = (tmp_path / "main.py").resolve()
+    ext = [e for e in graph.edges_from(main) if e.is_external]
+    assert ext == []
+    assert {e.to_file for e in graph.edges_from(main) if e.to_file is not None} == {(ns / "mod.py").resolve()}

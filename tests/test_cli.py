@@ -121,3 +121,23 @@ def test_cli_pack_cp1252_console_encoding_does_not_crash(tmp_path: Path) -> None
         capture_output=True,
     )
     assert proc.returncode == 0, proc.stderr.decode("cp1252", errors="replace")
+
+
+def test_cli_pack_exclude_type_checking_flag(tmp_path: Path) -> None:
+    (tmp_path / "types_mod.py").write_text("class Heavy: pass\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import types_mod\n",
+        encoding="utf-8",
+    )
+    res_inc = runner.invoke(app, ["pack", str(tmp_path / "main.py"), "--root", str(tmp_path), "--no-cache"])
+    assert res_inc.exit_code == 0
+    assert "types_mod.py" in res_inc.stdout
+
+    res_exc = runner.invoke(
+        app,
+        ["pack", str(tmp_path / "main.py"), "--root", str(tmp_path), "--no-cache", "--exclude-type-checking"],
+    )
+    assert res_exc.exit_code == 0
+    assert "types_mod.py" not in res_exc.stdout

@@ -94,6 +94,11 @@ def pack(
     strip_comments: bool = typer.Option(True, "--strip-comments/--keep-comments"),
     strip_docstrings: bool = typer.Option(True, "--strip-docstrings/--keep-docstrings"),
     strip_blank_lines: bool = typer.Option(True, "--strip-blank/--keep-blank"),
+    include_type_checking: bool = typer.Option(
+        True,
+        "--include-type-checking/--exclude-type-checking",
+        help="Include or exclude imports inside `if TYPE_CHECKING:` blocks.",
+    ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Force a full re-parse, ignoring the cache."),
 ) -> None:
     """Extract a surgical dependency chain from a target file and output packed source."""
@@ -138,7 +143,12 @@ def pack(
         _err(f"Warning: target has a parse error ({target_map.parse_error}); dependencies could not be traced.")
 
     try:
-        chain = extract_chain(graph, target, max_depth=depth)
+        chain = extract_chain(
+            graph,
+            target,
+            max_depth=depth,
+            include_type_checking=include_type_checking,
+        )
     except ValueError as e:
         _err(f"Error: {e}")
         raise typer.Exit(code=1)

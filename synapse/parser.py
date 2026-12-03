@@ -31,6 +31,7 @@ class ImportRecord:
     lineno: int
     is_relative: bool      # True for `from . import foo` / `from ..pkg import bar`
     level: int             # relative import level (0 = absolute)
+    is_type_checking: bool = False  # True when nested inside `if TYPE_CHECKING:`
 
 
 @dataclass
@@ -54,6 +55,8 @@ class FileSymbolMap:
     imports: list[ImportRecord] = field(default_factory=list)
     definitions: list[DefinitionRecord] = field(default_factory=list)
     parse_error: str | None = None  # populated if the file failed to parse (e.g. SyntaxError)
+    all_exports: list[str] | None = None  # literal string names from top-level __all__
+    has_code: bool = True  # False for empty / comment-only files (e.g. marker __init__.py)
 
 
 def _decorator_to_str(node: ast.expr) -> str:
@@ -97,24 +100,55 @@ def parse_file(path: str | Path) -> FileSymbolMap:
     except SyntaxError as e:
         return FileSymbolMap(path=path, parse_error=f"syntax_error: {e}")
 
-    symbol_map = FileSymbolMap(path=path)
+    symbol_map = FileSymbolMap(path=path, has_code=bool(tree.body))
     symbol_map.imports = _extract_imports(tree)
     symbol_map.definitions = _extract_definitions(tree)
+    symbol_map.all_exports = _extract_all_exports(tree)
     return symbol_map
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """Return True for `TYPE_CHECKING` or `<mod>.TYPE_CHECKING`."""
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _extract_all_exports(tree: ast.Module) -> list[str] | None:
+    """Extract literal string names from a top-level `__all__ = [...]` assignment."""
+    for stmt in tree.body:
+        target_names: list[str] = []
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign):
+            target_names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_names = [stmt.target.id]
+            value = stmt.value
+        if "__all__" in target_names and isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            items = [
+                elt.value
+                for elt in value.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            return items
+    return None
 
 
 def _extract_imports(tree: ast.Module) -> list[ImportRecord]:
     """
-    Walk the FULL tree (not just top-level) for import statements.
+    Walk the FULL tree (not just top-level) for import statements while tracking
+    `if TYPE_CHECKING:` blocks.
 
     Design decision: imports nested inside functions (lazy imports / conditional
-    imports) are still real dependencies of the file, so we use ast.walk here
-    rather than only scanning tree.body. This matters for dependency tracing —
-    missing a lazy import would silently break the dependency graph in Phase 2.
+    imports) are still real dependencies of the file, so we traverse all blocks
+    rather than only scanning tree.body.
     """
     imports: list[ImportRecord] = []
 
-    for node in ast.walk(tree):
+    def visit(node: ast.AST, in_type_checking: bool) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.append(
@@ -125,9 +159,12 @@ def _extract_imports(tree: ast.Module) -> list[ImportRecord]:
                         lineno=node.lineno,
                         is_relative=False,
                         level=0,
+                        is_type_checking=in_type_checking,
                     )
                 )
-        elif isinstance(node, ast.ImportFrom):
+            return
+
+        if isinstance(node, ast.ImportFrom):
             module = node.module or ""
             for alias in node.names:
                 imports.append(
@@ -138,9 +175,23 @@ def _extract_imports(tree: ast.Module) -> list[ImportRecord]:
                         lineno=node.lineno,
                         is_relative=node.level > 0,
                         level=node.level,
+                        is_type_checking=in_type_checking,
                     )
                 )
+            return
 
+        if isinstance(node, ast.If):
+            branch_tc = in_type_checking or _is_type_checking_guard(node.test)
+            for child in node.body:
+                visit(child, branch_tc)
+            for child in node.orelse:
+                visit(child, in_type_checking)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_type_checking)
+
+    visit(tree, False)
     return imports
 
 
