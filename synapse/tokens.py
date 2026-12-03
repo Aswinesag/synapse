@@ -242,6 +242,40 @@ class ChainTokenReport:
         return self.total_stripped > self.budget
 
 
+def compute_sources_tokens(
+    target: Path,
+    entries: list[tuple[Path, int, str]],
+    budget: int | None = None,
+    strip_comments: bool = True,
+    strip_docstrings: bool = True,
+    strip_blank_lines: bool = True,
+) -> ChainTokenReport:
+    """Compute raw and stripped token counts for pre-loaded `(file, depth, source)` entries."""
+    report = ChainTokenReport(target=target, budget=budget)
+
+    for file_path, depth, source in entries:
+        raw = count_tokens(source)
+        stripped_source = strip_source(
+            source,
+            strip_comments=strip_comments,
+            strip_docstrings=strip_docstrings,
+            strip_blank_lines=strip_blank_lines,
+        )
+        stripped = count_tokens(stripped_source)
+
+        report.files.append(
+            FileTokenInfo(
+                file=file_path,
+                raw_tokens=raw,
+                stripped_tokens=stripped,
+                depth=depth,
+                stripped_source=stripped_source,
+            )
+        )
+
+    return report
+
+
 def compute_chain_tokens(
     chain: DependencyChain,
     budget: int | None = None,
@@ -257,31 +291,19 @@ def compute_chain_tokens(
     needs to produce a modified text too — the AST from parse_file() doesn't
     retain enough to reconstruct stripped source cheaply.
     """
-    report = ChainTokenReport(target=chain.target, budget=budget)
-
+    entries: list[tuple[Path, int, str]] = []
     for node in chain.nodes:
         try:
             source = read_python_source(node.file)
         except (OSError, UnicodeDecodeError, SyntaxError, LookupError):
             continue  # unreadable file: skip rather than crash the whole report
+        entries.append((node.file, node.depth, source))
 
-        raw = count_tokens(source)
-        stripped_source = strip_source(
-            source,
-            strip_comments=strip_comments,
-            strip_docstrings=strip_docstrings,
-            strip_blank_lines=strip_blank_lines,
-        )
-        stripped = count_tokens(stripped_source)
-
-        report.files.append(
-            FileTokenInfo(
-                file=node.file,
-                raw_tokens=raw,
-                stripped_tokens=stripped,
-                depth=node.depth,
-                stripped_source=stripped_source,
-            )
-        )
-
-    return report
+    return compute_sources_tokens(
+        chain.target,
+        entries,
+        budget=budget,
+        strip_comments=strip_comments,
+        strip_docstrings=strip_docstrings,
+        strip_blank_lines=strip_blank_lines,
+    )

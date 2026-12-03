@@ -141,3 +141,27 @@ def test_cli_pack_exclude_type_checking_flag(tmp_path: Path) -> None:
     )
     assert res_exc.exit_code == 0
     assert "types_mod.py" not in res_exc.stdout
+
+
+def test_cli_pack_symbols_flag_slices_unused_definitions(tmp_path: Path) -> None:
+    (tmp_path / "lib.py").write_text(
+        "def used_fn():\n"
+        "    return 1\n"
+        "\n"
+        "def huge_unused_fn():\n"
+        "    return 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.py").write_text("from lib import used_fn\nprint(used_fn())\n", encoding="utf-8")
+
+    res_full = runner.invoke(app, ["pack", str(tmp_path / "main.py"), "--root", str(tmp_path), "--no-cache"])
+    assert res_full.exit_code == 0
+    assert "huge_unused_fn" in res_full.stdout
+
+    res_sym = runner.invoke(
+        app,
+        ["pack", str(tmp_path / "main.py"), "--root", str(tmp_path), "--no-cache", "--symbols"],
+    )
+    assert res_sym.exit_code == 0
+    assert "def used_fn():" in res_sym.stdout
+    assert "huge_unused_fn" not in res_sym.stdout

@@ -26,7 +26,8 @@ from synapse.cache import build_dependency_graph_cached
 from synapse.chain import extract_chain
 from synapse.clipboard import copy_to_clipboard
 from synapse.graph import build_dependency_graph
-from synapse.tokens import compute_chain_tokens
+from synapse.symbols import extract_symbol_chain
+from synapse.tokens import compute_chain_tokens, compute_sources_tokens
 
 app = typer.Typer(help="synapse: surgical dependency-chain extraction for AI coding agents.")
 
@@ -98,6 +99,11 @@ def pack(
         "--include-type-checking/--exclude-type-checking",
         help="Include or exclude imports inside `if TYPE_CHECKING:` blocks.",
     ),
+    symbols: bool = typer.Option(
+        False,
+        "--symbols/--full-files",
+        help="Extract only referenced functions/classes from dependency files instead of full files.",
+    ),
     no_cache: bool = typer.Option(False, "--no-cache", help="Force a full re-parse, ignoring the cache."),
 ) -> None:
     """Extract a surgical dependency chain from a target file and output packed source."""
@@ -141,24 +147,45 @@ def pack(
     if target_map.parse_error:
         _err(f"Warning: target has a parse error ({target_map.parse_error}); dependencies could not be traced.")
 
+    symbol_labels: dict[Path, list[str]] = {}
     try:
-        chain = extract_chain(
-            graph,
-            target,
-            max_depth=depth,
-            include_type_checking=include_type_checking,
-        )
+        if symbols:
+            sym_chain = extract_symbol_chain(
+                graph,
+                target,
+                max_depth=depth,
+                include_type_checking=include_type_checking,
+            )
+            truncated = sym_chain.truncated
+            symbol_labels = {
+                item.file: item.symbols for item in sym_chain.items if not item.is_full_file
+            }
+            report = compute_sources_tokens(
+                sym_chain.target,
+                [(item.file, item.depth, item.source) for item in sym_chain.items],
+                budget=budget,
+                strip_comments=strip_comments,
+                strip_docstrings=strip_docstrings,
+                strip_blank_lines=strip_blank_lines,
+            )
+        else:
+            chain = extract_chain(
+                graph,
+                target,
+                max_depth=depth,
+                include_type_checking=include_type_checking,
+            )
+            truncated = chain.truncated
+            report = compute_chain_tokens(
+                chain,
+                budget=budget,
+                strip_comments=strip_comments,
+                strip_docstrings=strip_docstrings,
+                strip_blank_lines=strip_blank_lines,
+            )
     except ValueError as e:
         _err(f"Error: {e}")
         raise typer.Exit(code=1)
-
-    report = compute_chain_tokens(
-        chain,
-        budget=budget,
-        strip_comments=strip_comments,
-        strip_docstrings=strip_docstrings,
-        strip_blank_lines=strip_blank_lines,
-    )
 
     # One-time approximation warning, per the user-specified format.
     if report.any_approximate:
@@ -168,11 +195,16 @@ def pack(
     _err(f"\nsynapse pack: {target.relative_to(root)}  (depth={depth})")
     for f in report.files:
         marker = "*" if f.depth == 0 else " "
+        sym_suffix = ""
+        if f.file in symbol_labels:
+            syms = symbol_labels[f.file]
+            preview = ",".join(syms[:5]) + (f",+{len(syms) - 5}" if len(syms) > 5 else "")
+            sym_suffix = f"  symbols={preview}"
         _err(
             f"  {marker} [{f.depth}] {f.file.relative_to(root)}"
-            f"  raw={f.raw_tokens.count}  stripped={f.stripped_tokens.count}"
+            f"  raw={f.raw_tokens.count}  stripped={f.stripped_tokens.count}{sym_suffix}"
         )
-    if chain.truncated:
+    if truncated:
         _err(f"  (chain truncated at depth={depth} — some files have unexplored local deps; increase --depth)")
 
     budget_line = f"\n  total: {report.total_stripped} tokens (stripped), {report.total_raw} raw"
